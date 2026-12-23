@@ -1,0 +1,76 @@
+# Build the container, prove it starts, and release it to Cloud Run.
+#
+# Pull requests only build and smoke-test. Nothing is released until the
+# repository variable CLOUD_RUN_ENABLED is "true". Railway stays live until then.
+name: cloud-run
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PROJECT: loveshots-prod
+  REGION: us-central1
+  SERVICE: besties-cleaning
+  IMAGE: us-central1-docker.pkg.dev/loveshots-prod/besties-cleaning/app
+  PUBLIC_URL: https://besties-cleaning-114550675636.us-central1.run.app
+
+jobs:
+  build:
+    name: image builds and starts
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -f Dockerfile.cloudrun -t app:ci .
+      - name: The image starts and answers
+        run: |
+          docker run -d --name app -p 127.0.0.1:18080:8080 -e PORT=8080  app:ci
+          for _ in $(seq 1 45); do
+            if curl -fsS -o /dev/null http://127.0.0.1:18080/health; then echo "answers /health"; exit 0; fi
+            sleep 1
+          done
+          docker logs app
+          exit 1
+
+  release:
+    name: release to Cloud Run
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.CLOUD_RUN_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: besties-cleaning-cloud-run
+      cancel-in-progress: false
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/114550675636/locations/global/workloadIdentityPools/github/providers/besties-cleaning
+          service_account: besties-cleaning-deploy@loveshots-prod.iam.gserviceaccount.com
+      - uses: google-github-actions/setup-gcloud@v2
+      - run: gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+      - name: Build and publish this commit
+        run: |
+          docker build -f Dockerfile.cloudrun -t "$IMAGE:$GITHUB_SHA" .
+          docker push "$IMAGE:$GITHUB_SHA"
+
+      # Settings and secret references live on the service, so a release only
+      # changes the image. Starts on demand, so it costs nothing while idle.
+      - name: Release the service
+        run: |
+          gcloud run services update "$SERVICE" \
+            --project "$PROJECT" --region "$REGION" --image "$IMAGE:$GITHUB_SHA" \
+            --min-instances 0 --max-instances 1 --quiet
+      - name: The live service answers
+        run: curl -fsS --retry 10 --retry-delay 6 --retry-all-errors -o /dev/null "$PUBLIC_URL/health"
