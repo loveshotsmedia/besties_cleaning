@@ -1,0 +1,8 @@
+# Named so Railway, which builds this repo its own way, does not pick it up.
+FROM python:3.13-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY routes ./routes
+ENV PYTHONUNBUFFERED=1 PORT=8080
+CMD ["sh", "-c", "exec uvicorn routes.main:app --host 0.0.0.0 --port ${PORT}"]
