@@ -18,6 +18,7 @@ env:
   REGION: us-central1
   SERVICE: besties-cleaning
   IMAGE: us-central1-docker.pkg.dev/loveshots-prod/besties-cleaning/app
+  RUNTIME_ACCOUNT: besties-cleaning-run@loveshots-prod.iam.gserviceaccount.com
   PUBLIC_URL: https://besties-cleaning-114550675636.us-central1.run.app
 
 jobs:
@@ -65,12 +66,34 @@ jobs:
           docker build -f Dockerfile.cloudrun -t "$IMAGE:$GITHUB_SHA" .
           docker push "$IMAGE:$GITHUB_SHA"
 
-      # Settings and secret references live on the service, so a release only
+      # The first release creates the service, private and with its own runtime
+      # account. After that, settings live on the service and a release only
       # changes the image. Starts on demand, so it costs nothing while idle.
       - name: Release the service
         run: |
-          gcloud run services update "$SERVICE" \
-            --project "$PROJECT" --region "$REGION" --image "$IMAGE:$GITHUB_SHA" \
-            --min-instances 0 --max-instances 1 --quiet
-      - name: The live service answers
-        run: curl -fsS --retry 10 --retry-delay 6 --retry-all-errors -o /dev/null "$PUBLIC_URL/health"
+          FOUND=$(gcloud run services list --project "$PROJECT" --region "$REGION" \
+            --filter "metadata.name=$SERVICE" --format 'value(metadata.name)')
+          if [ "$FOUND" = "$SERVICE" ]; then
+            gcloud run services update "$SERVICE" \
+              --project "$PROJECT" --region "$REGION" --image "$IMAGE:$GITHUB_SHA" \
+              --min-instances 0 --max-instances 1 --quiet
+          else
+            gcloud run deploy "$SERVICE" \
+              --project "$PROJECT" --region "$REGION" --image "$IMAGE:$GITHUB_SHA" \
+              --service-account "$RUNTIME_ACCOUNT" --no-allow-unauthenticated \
+              --min-instances 0 --max-instances 1 --quiet
+          fi
+      # 403 means the service is still private, which is expected until the
+      # switch from Railway. Cloud Run has already checked that it started.
+      - name: The service answers
+        run: |
+          for _ in $(seq 1 10); do
+            CODE=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' "$PUBLIC_URL/health" || true)
+            case "$CODE" in
+              200) echo "answers /health"; exit 0 ;;
+              403) echo "::notice::Released, but still private"; exit 0 ;;
+            esac
+            sleep 6
+          done
+          echo "::error::/health returned $CODE"
+          exit 1
